@@ -14,6 +14,19 @@ jobs:
       - name: Check Xcode version
         run: xcodebuild -version
 
+      - name: Fix absolute source paths
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path("LumiFur.xcodeproj/project.pbxproj")
+          text = p.read_text()
+          old = "/Users/stephanritchie/Documents/Xcode/LumiFur/"
+          text = text.replace(old, str(Path.cwd()) + "/")
+          p.write_text(text)
+          print("Source paths updated")
+          PY
+
       - name: List available schemes
         run: |
           xcodebuild -list -project LumiFur.xcodeproj
