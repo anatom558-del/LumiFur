@@ -297,6 +297,36 @@ final class BLEClient: NSObject, @unchecked Sendable {
         syncOnQueue { max(0, min(512, targetPeripheral?.maximumWriteValueLength(for: .withResponse) ?? 20) - 4) }
     }
 
+    func customFastLimit() -> Int {
+        syncOnQueue {
+            guard let p = targetPeripheral, p.state == .connected,
+                  let c = characteristics[.customData], c.properties.contains(.writeWithoutResponse) else { return 0 }
+            return max(0, min(512, p.maximumWriteValueLength(for: .withoutResponse)) - 4)
+        }
+    }
+
+    func customFastSend(_ data: Data) async throws {
+        for _ in 0..<2500 {
+            try Task.checkCancellation()
+            let sent = try syncOnQueue { () throws -> Bool in
+                guard let p = targetPeripheral, p.state == .connected,
+                      let c = characteristics[.customData], c.properties.contains(.writeWithoutResponse),
+                      characteristics[.customStatus]?.isNotifying == true else {
+                    throw BLEClientError.customDiagnostic("Fast upload unavailable; reconnect to visor.")
+                }
+                guard data.count <= p.maximumWriteValueLength(for: .withoutResponse), data.count <= 512 else {
+                    throw BLEClientError.customDiagnostic("Fast packet exceeds BLE limit.")
+                }
+                guard p.canSendWriteWithoutResponse else { return false }
+                p.writeValue(data, for: c, type: .withoutResponse)
+                return true
+            }
+            if sent { return }
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        throw BLEClientError.writeTimedOut
+    }
+
     func customSend(_ data: Data, payload: Bool = false) throws {
         try syncOnQueue {
             guard let peripheral = targetPeripheral, peripheral.state == .connected else {
