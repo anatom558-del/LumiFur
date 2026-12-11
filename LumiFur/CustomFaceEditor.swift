@@ -229,9 +229,15 @@ struct CustomFaceEditor: View {
             ctx.draw(image, in: CGRect(x: (128-dw)/2, y: (32-dh)/2, width: dw, height: dh)); return true
         }
         guard ok else { throw failure("Cannot convert image") }
-        return stride(from: 0, to: rgba.count, by: 4).map { i in
-            (UInt16(rgba[i] >> 3) << 11) | (UInt16(rgba[i+1] >> 2) << 5) | UInt16(rgba[i+2] >> 3)
+        var result: [UInt16] = []
+        result.reserveCapacity(4096)
+        for i in stride(from: 0, to: rgba.count, by: 4) {
+            let red: UInt16 = UInt16(rgba[i] >> 3) << 11
+            let green: UInt16 = UInt16(rgba[i + 1] >> 2) << 5
+            let blue: UInt16 = UInt16(rgba[i + 2] >> 3)
+            result.append(red | green | blue)
         }
+        return result
     }
     private func importMedia(_ url: URL) async throws -> SnootrixAnimation {
         let ext = url.pathExtension.lowercased()
@@ -254,7 +260,13 @@ struct CustomFaceEditor: View {
                 let time = CMTime(seconds: Double(i)/Double(fps), preferredTimescale: 60000)
                 let (image, _) = try await generator.image(at: time)
                 frames.append(try raster(image))
-                durations.append(UInt16(max(1, Int((min(duration, Double(i+1)/Double(fps))-Double(i)/Double(fps))*1000))))
+                let frameRate: Double = Double(fps)
+                let startSeconds: Double = Double(i) / frameRate
+                let nextSeconds: Double = Double(i + 1) / frameRate
+                let endSeconds: Double = min(duration, nextSeconds)
+                let milliseconds: Double = (endSeconds - startSeconds) * 1000.0
+                let delay: Int = max(1, Int(milliseconds))
+                durations.append(UInt16(delay))
                 message = "Converting \(i+1)/\(count)"
             }
         } else {
