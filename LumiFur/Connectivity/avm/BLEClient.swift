@@ -293,6 +293,10 @@ final class BLEClient: NSObject, @unchecked Sendable {
         syncOnQueue { (customRevision, customMessage, customNames) }
     }
 
+    func customPayloadLimit() -> Int {
+        syncOnQueue { max(0, min(512, targetPeripheral?.maximumWriteValueLength(for: .withResponse) ?? 20) - 4) }
+    }
+
     func customSend(_ data: Data, payload: Bool = false) throws {
         try syncOnQueue {
             guard let peripheral = targetPeripheral, peripheral.state == .connected else {

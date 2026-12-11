@@ -901,7 +901,7 @@ final class AccessoryViewModel: ObservableObject {
 
     @discardableResult
     func setView(_ view: Int) -> Bool {
-        guard (1...50).contains(view), selectedView != view else { return false }
+        guard !SharedOptions.removedFaceIDs.contains(view), (1...50).contains(view), selectedView != view else { return false }
         guard isConnected else {
             presentError("Connect to your LumiFur controller before changing the view.")
             return false
