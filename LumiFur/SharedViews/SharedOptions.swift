@@ -76,6 +76,7 @@ struct SharedOptions {
         .emoji("😠"),                    // VIEW_ANGRY_FACE   → view 32
     ]
 
+    static let removedFaceIDs: Set<Int> = [16, 17, 22, 23, 26, 27, 29, 30, 31]
     static let strobeActionSymbol = "laser.burst"
 }
 
