@@ -133,7 +133,7 @@ final class WatchConnectivityManager: NSObject, ObservableObject, WCSessionDeleg
 
     func selectView(_ view: Int) {
         let count = SharedOptions.protoActionOptions.count
-        guard FaceSelection.clamped(view, count: count) == view else { return }
+        guard !SharedOptions.removedFaceIDs.contains(view), FaceSelection.clamped(view, count: count) == view else { return }
         guard canControlController else {
             presentUnavailableMessage()
             return
@@ -147,12 +147,13 @@ final class WatchConnectivityManager: NSObject, ObservableObject, WCSessionDeleg
     }
 
     func moveSelectedView(by offset: Int) {
-        guard let next = FaceSelection.adjacent(
-            to: selectedView,
-            offset: offset,
-            count: SharedOptions.protoActionOptions.count
-        ) else { return }
-        selectView(next)
+        let count = SharedOptions.protoActionOptions.count
+        var current = selectedView
+        for _ in 0..<count {
+            guard let next = FaceSelection.adjacent(to: current, offset: offset, count: count) else { return }
+            if !SharedOptions.removedFaceIDs.contains(next) { selectView(next); return }
+            current = next
+        }
     }
 
     func setAutoBrightness(_ enabled: Bool) {

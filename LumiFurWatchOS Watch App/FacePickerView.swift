@@ -14,7 +14,7 @@ struct FacePickerView: View {
     var body: some View {
         ScrollView {
             LazyVGrid(columns: columns, spacing: 8) {
-                ForEach(Array(SharedOptions.protoActionOptions.enumerated()), id: \.offset) { index, action in
+                ForEach(Array(SharedOptions.protoActionOptions.enumerated()).filter { !SharedOptions.removedFaceIDs.contains($0.offset + 1) }, id: \.offset) { index, action in
                     let view = index + 1
                     FaceTile(
                         action: action,
