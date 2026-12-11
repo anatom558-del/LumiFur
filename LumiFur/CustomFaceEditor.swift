@@ -65,6 +65,7 @@ struct CustomFaceEditor: View {
     @State private var animation: SnootrixAnimation?
     @State private var previewID = UUID()
     @State private var scaling = "Fit"
+    @State private var panelLayout = "Mirrored"
     @State private var fps = 15
     @State private var storage: [Int] = []
     @State private var sizes: [String: Int] = [:]
@@ -75,13 +76,17 @@ struct CustomFaceEditor: View {
         ScrollView {
             VStack(spacing: 16) {
                 Button("Import image, GIF, video or Snootrix") { importing = true }.buttonStyle(.bordered).disabled(busy)
+                Picker("Panel layout", selection: $panelLayout) {
+                    ForEach(["Full visor", "Duplicate", "Mirrored"], id: \.self) { Text($0) }
+                }.pickerStyle(.segmented).disabled(busy)
+                Text("Panel layout applies to images and videos. Snootrix keeps its original layout.").font(.caption)
                 Picker("Scaling", selection: $scaling) {
                     ForEach(["Fit", "Crop", "Stretch"], id: \.self) { Text($0) }
                 }.pickerStyle(.segmented).disabled(busy)
                 Picker("Video FPS", selection: $fps) {
                     ForEach([5, 10, 15, 20, 25], id: \.self) { Text("\($0) FPS").tag($0) }
                 }.disabled(busy)
-                Text("Choose scaling and FPS before importing.").font(.caption)
+                Text("Choose panel layout, scaling and FPS before importing.").font(.caption)
                 if let animation {
                     Text("\(animation.frames.count) frames · \(animation.durations.reduce(0) { $0 + Int($1) }) ms loop").font(.caption)
                     Button("Use first frame as static face") { pixels = animation.frames[Int(animation.order[0])]; self.animation = nil; undo = nil; previewID = UUID() }.disabled(busy)
@@ -217,16 +222,18 @@ struct CustomFaceEditor: View {
         }
     }
     private func raster(_ image: CGImage) throws -> [UInt16] {
-        var rgba = [UInt8](repeating: 0, count: 4096*4)
+        let width = panelLayout == "Full visor" ? 128 : 64
+        let targetWidth = CGFloat(width)
+        var rgba = [UInt8](repeating: 0, count: width * 32 * 4)
         let w = CGFloat(image.width), h = CGFloat(image.height)
-        let factor = scaling == "Crop" ? max(128/w, 32/h) : min(128/w, 32/h)
-        let dw = scaling == "Stretch" ? 128 : w*factor
+        let factor = scaling == "Crop" ? max(targetWidth/w, 32/h) : min(targetWidth/w, 32/h)
+        let dw = scaling == "Stretch" ? targetWidth : w*factor
         let dh = scaling == "Stretch" ? 32 : h*factor
         let ok = rgba.withUnsafeMutableBytes { raw -> Bool in
-            guard let ctx = CGContext(data: raw.baseAddress, width: 128, height: 32, bitsPerComponent: 8, bytesPerRow: 512, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue) else { return false }
-            ctx.setFillColor(CGColor(gray: 0, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: 128, height: 32))
+            guard let ctx = CGContext(data: raw.baseAddress, width: width, height: 32, bitsPerComponent: 8, bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue) else { return false }
+            ctx.setFillColor(CGColor(gray: 0, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: targetWidth, height: 32))
             ctx.interpolationQuality = .high
-            ctx.draw(image, in: CGRect(x: (128-dw)/2, y: (32-dh)/2, width: dw, height: dh)); return true
+            ctx.draw(image, in: CGRect(x: (targetWidth-dw)/2, y: (32-dh)/2, width: dw, height: dh)); return true
         }
         guard ok else { throw failure("Cannot convert image") }
         var result: [UInt16] = []
@@ -237,7 +244,17 @@ struct CustomFaceEditor: View {
             let blue: UInt16 = UInt16(rgba[i + 2] >> 3)
             result.append(red | green | blue)
         }
-        return result
+        if width == 128 { return result }
+        var full = [UInt16](repeating: 0, count: 4096)
+        for y in 0..<32 {
+            for x in 0..<64 {
+                let pixel = result[y * 64 + x]
+                full[y * 128 + x] = pixel
+                let rightX = panelLayout == "Mirrored" ? 127 - x : 64 + x
+                full[y * 128 + rightX] = pixel
+            }
+        }
+        return full
     }
     private func importMedia(_ url: URL) async throws -> SnootrixAnimation {
         let ext = url.pathExtension.lowercased()
