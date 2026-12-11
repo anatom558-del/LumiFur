@@ -42,6 +42,9 @@ final class BLEClient: NSObject, @unchecked Sendable {
     private var centralManager: CBCentralManager?
     private var targetPeripheral: CBPeripheral?
     private var characteristics = CharacteristicRegistry()
+    private var customRevision = 0
+    private var customMessage = ""
+    private var customNames: [String] = []
     private var historyAssembler = TemperatureHistoryAssembler()
     private var writeContinuation: CheckedContinuation<Void, Error>?
     private var writeTimeoutWorkItem: DispatchWorkItem?
@@ -285,6 +288,31 @@ final class BLEClient: NSObject, @unchecked Sendable {
         }
     }
 
+    func customSnapshot() -> (Int, String, [String]) {
+        syncOnQueue { (customRevision, customMessage, customNames) }
+    }
+
+    func customSend(_ data: Data, payload: Bool = false) throws {
+        try syncOnQueue {
+            guard let peripheral = targetPeripheral, peripheral.state == .connected,
+                  let characteristic = characteristics[payload ? .customData : .customControl],
+                  let status = characteristics[.customStatus], status.isNotifying else {
+                throw BLEClientError.missingCharacteristic("custom face (connect and wait for discovery)")
+            }
+            guard data.count <= peripheral.maximumWriteValueLength(for: .withResponse) else {
+                throw BLEClientError.missingCharacteristic("packet exceeds BLE write limit")
+            }
+            peripheral.writeValue(data, for: characteristic, type: .withResponse)
+        }
+    }
+
+    func customReadList() {
+        performOnQueue { [weak self] in
+            guard let self, let p = self.targetPeripheral, let c = self.characteristics[.customList] else { return }
+            p.readValue(for: c)
+        }
+    }
+
     // MARK: Private helpers
 
     private func emit(_ event: Event) {
@@ -303,12 +331,12 @@ final class BLEClient: NSObject, @unchecked Sendable {
         }
     }
 
-    private func syncOnQueue<Value>(_ work: () -> Value) -> Value {
+    private func syncOnQueue<Value>(_ work: () throws -> Value) rethrows -> Value {
         if DispatchQueue.getSpecific(key: queueKey) != nil {
-            return work()
+            return try work()
         }
 
-        return queue.sync(execute: work)
+        return try queue.sync(execute: work)
     }
 
     private func write(
@@ -354,6 +382,19 @@ final class BLEClient: NSObject, @unchecked Sendable {
 
     private func configure(_ characteristic: CBCharacteristic, on peripheral: CBPeripheral) {
         switch characteristic.uuid {
+        case BLEIdentifiers.customControl:
+            characteristics[.customControl] = characteristic
+
+        case BLEIdentifiers.customData:
+            characteristics[.customData] = characteristic
+
+        case BLEIdentifiers.customStatus:
+            characteristics[.customStatus] = characteristic
+            peripheral.setNotifyValue(true, for: characteristic)
+
+        case BLEIdentifiers.customList:
+            characteristics[.customList] = characteristic
+
         case BLEIdentifiers.deviceInfo:
             characteristics[.deviceInfo] = characteristic
             peripheral.readValue(for: characteristic)
@@ -657,6 +698,15 @@ extension BLEClient: CBPeripheralDelegate {
             guard let data = characteristic.value else { return }
 
             switch characteristic.uuid {
+            case BLEIdentifiers.customStatus:
+                self.customMessage = String(decoding: data, as: UTF8.self)
+                self.customRevision += 1
+            case BLEIdentifiers.customList:
+                if let names = try? JSONDecoder().decode([String].self, from: data) {
+                    self.customNames = names
+                    self.customRevision += 1
+                    self.customMessage = "LIST_READ"
+                }
             case BLEIdentifiers.deviceInfo:
                 if let info = AccessoryNotificationParser.deviceInfo(from: data) {
                     self.emit(.deviceInfoUpdated(info))
@@ -748,6 +798,11 @@ extension BLEClient: CBPeripheralDelegate {
 // MARK: - Transport internals
 
 private enum AccessoryCharacteristic: Hashable {
+    case customControl
+    case customData
+    case customStatus
+    case customList
+
     case view
     case config
     case temperature
@@ -820,6 +875,11 @@ private struct CharacteristicRegistry {
 }
 
 private enum BLEIdentifiers {
+    static let customControl = CBUUID(string: "7f9b8b12-1234-4c55-9b77-a19d55aa0041")
+    static let customData = CBUUID(string: "7f9b8b12-1234-4c55-9b77-a19d55aa0042")
+    static let customStatus = CBUUID(string: "7f9b8b12-1234-4c55-9b77-a19d55aa0043")
+    static let customList = CBUUID(string: "7f9b8b12-1234-4c55-9b77-a19d55aa0044")
+
     static let service = CBUUID(string: "01931c44-3867-7740-9867-c822cb7df308")
     static let view = CBUUID(string: "01931c44-3867-7427-96ab-8d7ac0ae09fe")
     static let config = CBUUID(string: "01931c44-3867-7427-96ab-8d7ac0ae09ff")
@@ -836,6 +896,7 @@ private enum BLEIdentifiers {
     static let strobeSettings = CBUUID(string: "7f9b8b12-1234-4c55-9b77-a19d55aa0033")
 
     static let discoverableCharacteristics: [CBUUID] = [
+        customControl, customData, customStatus, customList,
         view,
         config,
         temperature,

@@ -274,7 +274,7 @@ struct ContentView: View {
 
         /// Keep the editor implementation available to development builds while
         /// removing the unfinished destination from the shipped navigation.
-        static let isCustomEditorAvailable = false
+        static let isCustomEditorAvailable = true
         static var visibleCases: [SidebarItem] {
             allCases.filter { item in
                 item != .profile || isCustomEditorAvailable
@@ -386,7 +386,7 @@ struct ContentView: View {
                 // MARK: – Custom Tab
                 if SidebarItem.isCustomEditorAvailable {
                     CompatibleNavigationStack {
-                        CustomLedView()
+                        CustomFaceEditor(client: bleModel.client)
                             .navigationTitle("Custom View")
                     }
                     .tabItem {
@@ -533,7 +533,7 @@ struct ContentView: View {
 
         case .profile:
             if SidebarItem.isCustomEditorAvailable {
-                CustomLedView()
+                CustomFaceEditor(client: bleModel.client)
             } else {
                 ContentUnavailableView(
                     "Custom Editor Unavailable",
