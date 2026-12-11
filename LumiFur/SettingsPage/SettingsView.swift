@@ -1091,10 +1091,7 @@ private struct ConfigSections: View {
             }
             .disabled(!bleModel.isConnected)
 
-            Toggle(isOn: matrixRainInsteadOfPlasmaBinding) {
-                SettingsLabel("Matrix Rain Instead of Plasma", systemImage: "character.textbox", color: .purple)
-            }
-            .disabled(!bleModel.isConnected)
+
 
             Picker(selection: boopModeBinding) {
                 Text("Default").tag(UInt8(0))
