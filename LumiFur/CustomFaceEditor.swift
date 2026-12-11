@@ -322,18 +322,58 @@ struct CustomFaceEditor: View {
         for b in bytes { crc ^= UInt32(b); for _ in 0..<8 { crc = (crc >> 1) ^ ((crc & 1) != 0 ? 0xedb88320 : 0) } }
         try await command(Data([1]) + le(UInt32(bytes.count)) + le(crc ^ 0xffffffff) + Data(face.utf8), expected: "ACK:0")
         do {
-            let chunk = client.customPayloadLimit()
+            let fast = client.customFastLimit()
+            let chunk = fast > 0 ? fast : client.customPayloadLimit()
             guard chunk > 0 else { throw failure("Invalid BLE packet size") }
             let started = Date()
-            for offset in stride(from: 0, to: bytes.count, by: chunk) {
-                let end = min(offset+chunk, bytes.count)
+            var offset = 0
+            while offset < bytes.count {
+                let batchStart = offset
+                var packets: [Data] = []
+                for _ in 0..<(fast > 0 ? 4 : 1) {
+                    if offset == bytes.count { break }
+                    // Compress up to 508 decoded bytes even on a small ATT link.
+                    var end = min(offset + 508, bytes.count)
+                    var raw = bytes.subdata(in: offset..<end)
+                    var packed = rle(raw)
+                    if packed.count > chunk && raw.count > chunk {
+                        end = min(offset + chunk, bytes.count)
+                        raw = bytes.subdata(in: offset..<end)
+                        packed = rle(raw)
+                    }
+                    let usePacked = packed.count < raw.count
+                    let flag: UInt32 = usePacked ? 0x80000000 : 0
+                    packets.append(le(UInt32(offset) | flag) + (usePacked ? packed : raw))
+                    offset = end
+                }
+                if fast > 0 {
+                    // Four packets maximum, below the firmware's 12-item queue.
+                    // Retransmit the same offsets on timeout; firmware ignores duplicates.
+                    var acknowledged = false
+                    for _ in 0..<3 {
+                        let revision = client.customSnapshot().0
+                        for (index, original) in packets.enumerated() {
+                            var packet = original
+                            if index + 1 < packets.count { packet[3] |= 0x40 }
+                            try await client.customFastSend(packet)
+                        }
+                        for _ in 0..<1000 {
+                            let (rev, status, _) = client.customSnapshot()
+                            if rev != revision {
+                                if status == "ACK:\(offset)" { acknowledged = true; break }
+                                if status.hasPrefix("ERR") { throw failure(status) }
+                            }
+                            try await Task.sleep(nanoseconds: 2_000_000)
+                        }
+                        if acknowledged { break }
+                    }
+                    guard acknowledged else { throw failure("Fast upload stalled at byte \(batchStart); reconnect and retry") }
+                } else {
+                    try await command(packets[0], expected: "ACK:\(offset)", payload: true)
+                }
                 let speed = Double(offset) / max(0.01, Date().timeIntervalSince(started))
                 let eta = speed > 0 ? Int(Double(bytes.count-offset)/speed) : 0
-                message = "Uploading \(end * 100 / bytes.count)% · \(Int(speed/1024)) KiB/s · \(eta)s left"
-                let raw = bytes.subdata(in: offset..<end)
-                let packed = rle(raw)
-                let usePacked = packed.count < raw.count
-                try await command(le(UInt32(offset) | (usePacked ? 0x80000000 : 0)) + (usePacked ? packed : raw), expected: "ACK:\(end)", payload: true)
+                message = "Uploading \(offset * 100 / bytes.count)% · \(Int(speed/1024)) KiB/s · \(eta)s left"
             }
             try await command(Data([2]), expected: "SAVED")
         } catch { try? client.customSend(Data([3])); throw error }
