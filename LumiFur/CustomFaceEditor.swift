@@ -1,6 +1,9 @@
 import SwiftUI
 import Foundation
 import UniformTypeIdentifiers
+import AVFoundation
+import ImageIO
+import CoreGraphics
 
 private struct SnootrixAnimation {
     let frames: [[UInt16]]
@@ -61,10 +64,24 @@ struct CustomFaceEditor: View {
     @State private var importing = false
     @State private var animation: SnootrixAnimation?
     @State private var previewID = UUID()
+    @State private var scaling = "Fit"
+    @State private var fps = 15
+    @State private var storage: [Int] = []
+    @State private var sizes: [String: Int] = [:]
+    @State private var deleteTarget: String? = nil
+    @State private var confirmAll = false
+    @State private var confirmVideo = false
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
-                Button("Import Snootrix File (.h)") { importing = true }.buttonStyle(.bordered).disabled(busy)
+                Button("Import image, GIF, video or Snootrix") { importing = true }.buttonStyle(.bordered).disabled(busy)
+                Picker("Scaling", selection: $scaling) {
+                    ForEach(["Fit", "Crop", "Stretch"], id: \.self) { Text($0) }
+                }.pickerStyle(.segmented).disabled(busy)
+                Picker("Video FPS", selection: $fps) {
+                    ForEach([5, 10, 15, 20, 25], id: \.self) { Text("\($0) FPS").tag($0) }
+                }.disabled(busy)
+                Text("Choose scaling and FPS before importing.").font(.caption)
                 if let animation {
                     Text("\(animation.frames.count) frames · \(animation.durations.reduce(0) { $0 + Int($1) }) ms loop").font(.caption)
                     Button("Use first frame as static face") { pixels = animation.frames[Int(animation.order[0])]; self.animation = nil; undo = nil; previewID = UUID() }.disabled(busy)
@@ -103,12 +120,21 @@ struct CustomFaceEditor: View {
                 }
                 TextField("Face name (1–32 letters or digits)", text: $name).textFieldStyle(.roundedBorder).disabled(busy)
                 Button(animation == nil ? "Upload and display" : "Upload animation and play") { run { try await upload() } }.buttonStyle(.borderedProminent).disabled(busy)
-                Button("Refresh saved faces") { run { try await refresh() } }.disabled(busy)
+                Divider()
+                Text("Visor Storage").font(.headline)
+                if storage.count == 3 {
+                    ProgressView(value: Double(storage[1]), total: Double(max(1, storage[0])))
+                    Text("\(formatBytes(storage[2])) free / \(formatBytes(storage[0])) total")
+                }
+                Text("Upload size: \(formatBytes(animation.map { ($0.frames.count + 1) * 8192 } ?? 8192))").font(.caption)
+                Button("Refresh storage and saved faces") { run { try await refreshStorage() } }.disabled(busy)
+                Button("Delete all custom media", role: .destructive) { confirmAll = true }.disabled(busy)
+                Button("Remove preloaded Bad Apple video", role: .destructive) { confirmVideo = true }.disabled(busy)
                 ForEach(names, id: \.self) { face in
                     HStack {
-                        Text(face); Spacer()
+                        Text(face); if let size = sizes[face] { Text(formatBytes(size)).font(.caption) }; Spacer()
                         Button("Display") { run { try await named(6, face, expected: "SELECTED") } }
-                        Button("Delete", role: .destructive) { run { try await named(5, face, expected: "DELETED"); try await refresh() } }
+                        Button("Delete", role: .destructive) { deleteTarget = face }
                     }.disabled(busy)
                 }
                 Button("Return to built-in face") { run { try await command(Data([7]), expected: "STOPPED") } }.disabled(busy)
@@ -116,21 +142,23 @@ struct CustomFaceEditor: View {
                 Text(message).font(.footnote)
             }.padding()
         }.fileImporter(isPresented: $importing, allowedContentTypes: [.item]) { result in
-            do {
+            run {
                 let url = try result.get()
                 let access = url.startAccessingSecurityScopedResource()
                 defer { if access { url.stopAccessingSecurityScopedResource() } }
-                guard url.pathExtension.lowercased() == "h" else { throw failure("Choose a Snootrix .h export") }
-                let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-                guard size <= 20_000_000 else { throw failure("File too large") }
-                let data = try Data(contentsOf: url)
-                guard data.count <= 20_000_000, let text = String(data: data, encoding: .utf8) else { throw failure("Invalid header file") }
-                let parsed = try SnootrixAnimation.parse(text)
-                animation = parsed; pixels = parsed.frames[Int(parsed.order[0])]; undo = nil
+                let parsed = try await importMedia(url)
+                animation = parsed.frames.count == 1 ? nil : parsed
+                pixels = parsed.frames[Int(parsed.order[0])]; undo = nil
                 name = String(url.deletingPathExtension().lastPathComponent.replacingOccurrences(of: "[^A-Za-z0-9_-]", with: "_", options: .regularExpression).prefix(32))
-                if name.isEmpty { name = "snootrix" }
-                previewID = UUID(); message = "Imported \(parsed.frames.count) frames"
-            } catch { message = error.localizedDescription }
+                if name.isEmpty { name = "media" }
+                previewID = UUID()
+            }
+        }.confirmationDialog("Delete this saved face?", isPresented: Binding(get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } }), presenting: deleteTarget) { face in
+            Button("Delete \(face)", role: .destructive) { deleteTarget = nil; run { try await named(5, face, expected: "DELETED"); try await refreshStorage() } }
+        }.confirmationDialog("Delete every custom face and animation?", isPresented: $confirmAll) {
+            Button("Delete all", role: .destructive) { run { try await command(Data([10]), expected: "CLEARED"); try await refreshStorage() } }
+        }.confirmationDialog("Delete the preloaded Bad Apple video?", isPresented: $confirmVideo) {
+            Button("Delete video", role: .destructive) { run { try await command(Data([11]), expected: "VIDEO_REMOVED"); try await refreshStorage() } }
         }.task(id: previewID) {
             guard let animation else { return }
             while !Task.isCancelled {
@@ -151,13 +179,13 @@ struct CustomFaceEditor: View {
     }
     private func failure(_ text: String) -> NSError { NSError(domain: "CustomFace", code: 1, userInfo: [NSLocalizedDescriptionKey: text]) }
     private func wait(_ revision: Int, expected: String) async throws {
-        for _ in 0..<1000 {
+        for _ in 0..<5000 {
             let (rev, status, _) = client.customSnapshot()
             if rev != revision {
                 if status == expected || (expected == "LIST_OK" && status == "LIST_TRUNCATED") { return }
                 if status.hasPrefix("ERR") || status.hasPrefix("ACK:") { throw failure(status) }
             }
-            try await Task.sleep(nanoseconds: 10_000_000)
+            try await Task.sleep(nanoseconds: 2_000_000)
         }
         throw failure("Timed out waiting for \(expected)")
     }
@@ -172,21 +200,114 @@ struct CustomFaceEditor: View {
         let rev = client.customSnapshot().0; client.customReadList()
         try await wait(rev, expected: "LIST_READ"); names = client.customSnapshot().2
     }
+    private func formatBytes(_ n: Int) -> String { ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file) }
+    private func readValues() async throws -> [String] {
+        let rev = client.customSnapshot().0; client.customReadList()
+        try await wait(rev, expected: "LIST_READ"); return client.customSnapshot().2
+    }
+    private func refreshStorage() async throws {
+        try await command(Data([8]), expected: "STORAGE_OK")
+        storage = try await readValues().compactMap { Int($0) }
+        try await refresh()
+        sizes = [:]
+        for face in names {
+            try await named(9, face, expected: "SIZE_OK")
+            let values = try await readValues()
+            sizes[face] = values.first.flatMap { Int($0) }
+        }
+    }
+    private func raster(_ image: CGImage) throws -> [UInt16] {
+        var rgba = [UInt8](repeating: 0, count: 4096*4)
+        let w = CGFloat(image.width), h = CGFloat(image.height)
+        let factor = scaling == "Crop" ? max(128/w, 32/h) : min(128/w, 32/h)
+        let dw = scaling == "Stretch" ? 128 : w*factor
+        let dh = scaling == "Stretch" ? 32 : h*factor
+        let ok = rgba.withUnsafeMutableBytes { raw -> Bool in
+            guard let ctx = CGContext(data: raw.baseAddress, width: 128, height: 32, bitsPerComponent: 8, bytesPerRow: 512, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue) else { return false }
+            ctx.setFillColor(CGColor(gray: 0, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: 128, height: 32))
+            ctx.interpolationQuality = .high
+            ctx.draw(image, in: CGRect(x: (128-dw)/2, y: (32-dh)/2, width: dw, height: dh)); return true
+        }
+        guard ok else { throw failure("Cannot convert image") }
+        return stride(from: 0, to: rgba.count, by: 4).map { i in
+            (UInt16(rgba[i] >> 3) << 11) | (UInt16(rgba[i+1] >> 2) << 5) | UInt16(rgba[i+2] >> 3)
+        }
+    }
+    private func importMedia(_ url: URL) async throws -> SnootrixAnimation {
+        let ext = url.pathExtension.lowercased()
+        if ext == "h" {
+            let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            guard size <= 20_000_000 else { throw failure("Header too large") }
+            return try SnootrixAnimation.parse(String(contentsOf: url, encoding: .utf8))
+        }
+        var frames: [[UInt16]] = []; var durations: [UInt16] = []
+        if ["mp4", "mov", "m4v"].contains(ext) {
+            let asset = AVURLAsset(url: url)
+            let duration = try await asset.load(.duration).seconds
+            guard duration.isFinite, duration > 0, duration * Double(fps) <= 383 else { throw failure("Video too long for selected FPS (383 frames maximum)") }
+            let generator = AVAssetImageGenerator(asset: asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: 1024, height: 1024)
+            generator.requestedTimeToleranceBefore = .zero; generator.requestedTimeToleranceAfter = .zero
+            let count = max(1, Int(ceil(duration * Double(fps))))
+            for i in 0..<count {
+                let time = CMTime(seconds: Double(i)/Double(fps), preferredTimescale: 60000)
+                let (image, _) = try await generator.image(at: time)
+                frames.append(try raster(image))
+                durations.append(UInt16(max(1, Int((min(duration, Double(i+1)/Double(fps))-Double(i)/Double(fps))*1000))))
+                message = "Converting \(i+1)/\(count)"
+            }
+        } else {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { throw failure("Unsupported image format") }
+            let count = CGImageSourceGetCount(source)
+            guard (1...383).contains(count) else { throw failure("Too many image frames") }
+            for i in 0..<count {
+                guard let image = CGImageSourceCreateImageAtIndex(source, i, nil) else { throw failure("Cannot decode image") }
+                frames.append(try raster(image))
+                let props = CGImageSourceCopyPropertiesAtIndex(source, i, nil) as? [CFString: Any]
+                let gif = props?[kCGImagePropertyGIFDictionary] as? [CFString: Any]
+                let delay = (gif?[kCGImagePropertyGIFUnclampedDelayTime] as? Double) ?? (gif?[kCGImagePropertyGIFDelayTime] as? Double) ?? 0.1
+                durations.append(UInt16(delay.isFinite ? min(65535, max(20, delay*1000)) : 100))
+            }
+        }
+        return SnootrixAnimation(frames: frames, order: frames.indices.map { UInt16($0) }, durations: durations)
+    }
     private func le(_ n: UInt32) -> Data { Data((0..<4).map { UInt8(truncatingIfNeeded: n >> ($0*8)) }) }
+    private func rle(_ data: Data) -> Data {
+        let input = Array(data); var out = Data(); var i = 0
+        while i < input.count {
+            var n = 1
+            while n < 255 && i+n < input.count && input[i+n] == input[i] { n += 1 }
+            out.append(UInt8(n)); out.append(input[i]); i += n
+        }
+        return out
+    }
     private func upload() async throws {
         let face = name
         guard face.range(of: "^[A-Za-z0-9_-]{1,32}$", options: .regularExpression) != nil else { throw failure("Invalid face name") }
         let bytes = animation?.encoded() ?? Data(pixels.flatMap { [UInt8(truncatingIfNeeded: $0), UInt8($0 >> 8)] })
+        try await command(Data([8]), expected: "STORAGE_OK")
+        storage = try await readValues().compactMap { Int($0) }
+        guard storage.count == 3, storage[2] >= bytes.count + 8192 else { throw failure("Not enough visor storage") }
         var crc: UInt32 = 0xffffffff
         for b in bytes { crc ^= UInt32(b); for _ in 0..<8 { crc = (crc >> 1) ^ ((crc & 1) != 0 ? 0xedb88320 : 0) } }
         try await command(Data([1]) + le(UInt32(bytes.count)) + le(crc ^ 0xffffffff) + Data(face.utf8), expected: "ACK:0")
         do {
-            for offset in stride(from: 0, to: bytes.count, by: 16) {
-                let end = min(offset+16, bytes.count); message = "Uploading \(end * 100 / bytes.count)%"
-                try await command(le(UInt32(offset)) + bytes.subdata(in: offset..<end), expected: "ACK:\(end)", payload: true)
+            let chunk = client.customPayloadLimit()
+            guard chunk > 0 else { throw failure("Invalid BLE packet size") }
+            let started = Date()
+            for offset in stride(from: 0, to: bytes.count, by: chunk) {
+                let end = min(offset+chunk, bytes.count)
+                let speed = Double(offset) / max(0.01, Date().timeIntervalSince(started))
+                let eta = speed > 0 ? Int(Double(bytes.count-offset)/speed) : 0
+                message = "Uploading \(end * 100 / bytes.count)% · \(Int(speed/1024)) KiB/s · \(eta)s left"
+                let raw = bytes.subdata(in: offset..<end)
+                let packed = rle(raw)
+                let usePacked = packed.count < raw.count
+                try await command(le(UInt32(offset) | (usePacked ? 0x80000000 : 0)) + (usePacked ? packed : raw), expected: "ACK:\(end)", payload: true)
             }
             try await command(Data([2]), expected: "SAVED")
         } catch { try? client.customSend(Data([3])); throw error }
-        try await named(6, face, expected: "SELECTED"); try await refresh()
+        try await named(6, face, expected: "SELECTED"); try await refreshStorage()
     }
 }

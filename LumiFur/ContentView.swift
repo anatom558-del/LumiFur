@@ -817,7 +817,7 @@ struct ContentView: View {
                 ScrollView(.vertical, showsIndicators: false) {
                     LazyVGrid(columns: Self.twoColumnGrid) {  // Use Self.twoColumnGrid
                         // 2. ForEach loops over identifiable data, not indices.
-                        ForEach(Self.items.indices, id: \.self) { index in
+                        ForEach(Self.items.indices.filter { !SharedOptions.removedFaceIDs.contains($0 + 1) }, id: \.self) { index in
                             let item = Self.items[index]
                             let faceNumber = index + 1
                             let showsStrobeMenu = shouldShowStrobeMenu(

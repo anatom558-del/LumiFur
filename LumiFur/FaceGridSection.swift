@@ -31,7 +31,7 @@ struct FaceGridSection: View {
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
             LazyVGrid(columns: Self.twoColumnGrid) {
-                ForEach(Self.items.indices, id: \.self) { index in
+                ForEach(Self.items.indices.filter { !SharedOptions.removedFaceIDs.contains($0 + 1) }, id: \.self) { index in
                     let item = Self.items[index]
                     let faceNumber = index + 1
 
